@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>Neon Bloom — Hand Flowers</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  :root {
+    --bg: #000000;
+    --ink: #f2f2f2;
+    --dim: #7a7a7a;
+    --mint: #34e0a1;
+    --stem: #4da3ff;
+    --petal: #ff3b57;
+  }
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    overflow: hidden;
+    font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+    color: var(--ink);
+  }
+
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  /* hidden source video — we paint frames onto the canvas ourselves */
+  #cam { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  #view {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    display: block;
+    background: #000;
+  }
+
+  /* ---- Start screen ---- */
+  #intro {
+    position: fixed; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 28px; padding: 32px; text-align: center;
+    background:
+      radial-gradient(120% 80% at 50% 12%, rgba(255,59,87,0.10), transparent 60%),
+      radial-gradient(120% 80% at 50% 100%, rgba(77,163,255,0.10), transparent 60%),
+      #000;
+  }
+  #intro .eyebrow { font-size: 11px; letter-spacing: 0.42em; color: var(--dim); text-transform: uppercase; }
+  #intro h1 { font-size: clamp(30px, 8vw, 54px); font-weight: 800; line-height: 1.02; letter-spacing: -0.02em; }
+  #intro h1 span { color: var(--petal); }
+  #intro p { max-width: 30ch; font-size: 13px; line-height: 1.7; color: var(--dim); }
+  #go {
+    margin-top: 6px;
+    font-family: inherit; font-size: 14px; font-weight: 700; letter-spacing: 0.06em;
+    color: #000; background: var(--mint);
+    border: none; border-radius: 999px; padding: 18px 40px; cursor: pointer;
+    transition: transform .12s ease, filter .12s ease;
+  }
+  #go:active { transform: scale(0.96); filter: brightness(1.05); }
+  #hint { font-size: 11px; color: #4a4a4a; letter-spacing: 0.03em; }
+
+  /* ---- HUD ---- */
+  #hud {
+    position: fixed; top: env(safe-area-inset-top, 14px); left: 14px; z-index: 5;
+    font-size: 12px; line-height: 1.5; letter-spacing: 0.04em;
+    color: rgba(255,255,255,0.85); text-shadow: 0 1px 6px rgba(0,0,0,0.8);
+    pointer-events: none; white-space: pre;
+  }
+  #hud .k { color: var(--mint); }
+
+  #status {
+    position: fixed; bottom: env(safe-area-inset-bottom, 18px); left: 50%; transform: translateX(-50%);
+    z-index: 5; font-size: 11px; letter-spacing: 0.05em; color: var(--dim);
+    background: rgba(0,0,0,0.5); padding: 8px 16px; border-radius: 999px;
+    pointer-events: none; text-align: center;
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <video id="cam" playsinline autoplay muted></video>
+    <canvas id="view"></canvas>
+  </div>
+
+  <div id="hud" class="hidden"></div>
+  <div id="status" class="hidden">Show your hand to the camera</div>
+
+  <div id="intro">
+    <div class="eyebrow">Neon Bloom</div>
+    <h1>Flowers from<br /><span>your hands</span></h1>
+    <p>Raise a hand to the camera and open your palm. Flowers grow from your fingertips and bloom as you spread your fingers.</p>
+    <button id="go">Start camera</button>
+    <div id="hint">Camera runs on your device only. Nothing is uploaded.</div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+  <script>
+  (function () {
+    "use strict";
+
+    var video   = document.getElementById("cam");
+    var canvas  = document.getElementById("view");
+    var ctx     = canvas.getContext("2d");
+    var intro   = document.getElementById("intro");
+    var goBtn   = document.getElementById("go");
+    var hud     = document.getElementById("hud");
+    var statusEl= document.getElementById("status");
+
+    // Fingertip landmark indices in MediaPipe's 21-point hand model
+    var TIPS = [4, 8, 12, 16, 20];
+    // Per-fingertip hue so the flowers aren't all identical
+    var HUES = [352, 12, 335, 28, 318];
+
+    // Smooth "grow" that eases up while a hand is present, and back down when it leaves
+    var grow = 0;
+    var lastResults = null;
+
+    function dist(a, b) {
+      var dx = a.x - b.x, dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+    function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+
+    // How open the hand is: average wrist->fingertip distance, normalised by palm size.
+    // ~0 when the hand is a fist, ~1 when the palm is wide open.
+    function handOpenness(lm) {
+      var wrist = lm[0];
+      var palmRef = lm[9]; // middle-finger base
+      var palm = dist(wrist, palmRef) || 0.0001;
+      var tips = [8, 12, 16, 20], sum = 0;
+      for (var i = 0; i < tips.length; i++) sum += dist(wrist, lm[tips[i]]);
+      var ratio = (sum / tips.length) / palm;
+      return clamp((ratio - 1.35) / (2.35 - 1.35), 0, 1);
+    }
+
+    // Draw one lotus-style petal pointing "up" from the origin.
+    function petal(len, wid) {
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(wid, -len * 0.5, 0, -len);
+      ctx.quadraticCurveTo(-wid, -len * 0.5, 0, 0);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // A flower that opens from bud (bloom~0) to full flower (bloom~1).
+    function flower(x, y, bloom, size, hue) {
+      var petals = 7;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.globalCompositeOperation = "lighter"; // additive glow
+      ctx.shadowBlur = 22;
+      ctx.shadowColor = "hsl(" + hue + ", 100%, 60%)";
+      ctx.fillStyle = "hsla(" + hue + ", 92%, 58%, 0.9)";
+
+      for (var i = 0; i < petals; i++) {
+        var target = (i / petals) * Math.PI * 2; // final radial slot
+        var angle = target * bloom;               // interpolate bud -> open
+        ctx.save();
+        ctx.rotate(angle);
+        petal(size, size * 0.34);
+        ctx.restore();
+      }
+
+      // bright center
+      ctx.shadowBlur = 14;
+      ctx.shadowColor = "hsl(" + (hue + 35) + ", 100%, 75%)";
+      ctx.fillStyle = "hsl(" + (hue + 30) + ", 100%, 72%)";
+      ctx.beginPath();
+      ctx.arc(0, 0, size * 0.13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Glowing stem from palm base to a fingertip.
+    function stem(x1, y1, x2, y2) {
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.strokeStyle = "rgba(77,163,255,0.75)";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      ctx.shadowBlur = 12;
+      ctx.shadowColor = "rgba(77,163,255,0.9)";
+      var mx = (x1 + x2) / 2, my = (y1 + y2) / 2 - 24; // slight upward bow
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.quadraticCurveTo(mx, my, x2, y2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawHand(lm, W, H, bloom) {
+      // NOTE: the video frame is drawn mirrored, so mirror landmark x too.
+      var px = function (p) { return { x: (1 - p.x) * W, y: p.y * H }; };
+      var palm = px(lm[0]);
+      var size = (28 + grow * 34) * (W / 720); // scale with resolution
+
+      for (var i = 0; i < TIPS.length; i++) {
+        var tip = px(lm[TIPS[i]]);
+        stem(palm.x, palm.y, tip.x, tip.y);
+      }
+      for (var j = 0; j < TIPS.length; j++) {
+        var t = px(lm[TIPS[j]]);
+        flower(t.x, t.y, clamp(bloom, 0.06, 1), size, HUES[j]);
+      }
+    }
+
+    function onResults(results) {
+      lastResults = results;
+      var img = results.image;
+      var W = img.width || 1280, H = img.height || 720;
+      if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+
+      // mirrored camera frame
+      ctx.save();
+      ctx.setTransform(-1, 0, 0, 1, W, 0);
+      ctx.drawImage(img, 0, 0, W, H);
+      ctx.restore();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+      // dim so the neon pops
+      ctx.fillStyle = "rgba(0,0,0,0.34)";
+      ctx.fillRect(0, 0, W, H);
+
+      var hands = results.multiHandLandmarks || [];
+      grow = lerp(grow, hands.length ? 1 : 0, 0.06);
+
+      var readout = "";
+      for (var i = 0; i < hands.length; i++) {
+        var bloom = handOpenness(hands[i]);
+        drawHand(hands[i], W, H, bloom);
+        readout += "Bloom " + (i + 1) + ": " + bloom.toFixed(2) + "\n";
+      }
+      readout += "Grow: " + grow.toFixed(2);
+      hud.innerHTML = readout.replace(/Bloom (\d): /g, '<span class="k">Bloom $1:</span> ')
+                             .replace(/Grow:/g, '<span class="k">Grow:</span>');
+
+      statusEl.classList.toggle("hidden", hands.length > 0);
+    }
+
+    function fail(msg) {
+      intro.classList.remove("hidden");
+      intro.innerHTML =
+        '<div class="eyebrow" style="color:var(--petal)">Camera unavailable</div>' +
+        '<p style="max-width:34ch">' + msg + '</p>' +
+        '<button id="go" onclick="location.reload()">Try again</button>';
+    }
+
+    function start() {
+      if (typeof Hands === "undefined" || typeof Camera === "undefined") {
+        fail("The hand-tracking library did not load. Check your connection and reload.");
+        return;
+      }
+      goBtn.disabled = true;
+      goBtn.textContent = "Loading…";
+
+      var hands = new Hands({
+        locateFile: function (f) {
+          return "https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/" + f;
+        }
+      });
+      hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.6
+      });
+      hands.onResults(onResults);
+
+      var camera = new Camera(video, {
+        onFrame: async function () { await hands.send({ image: video }); },
+        width: 1280,
+        height: 720,
+        facingMode: "user"
+      });
+
+      camera.start().then(function () {
+        intro.classList.add("hidden");
+        hud.classList.remove("hidden");
+        statusEl.classList.remove("hidden");
+      }).catch(function (err) {
+        var m = (err && err.name === "NotAllowedError")
+          ? "Camera permission was denied. Allow camera access in your browser, then reload."
+          : "Could not open the camera. Make sure the page is served over HTTPS and no other app is using the camera.";
+        fail(m);
+      });
+    }
+
+    goBtn.addEventListener("click", start);
+  })();
+  </script>
+</body>
+</html>
